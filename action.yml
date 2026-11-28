@@ -34,6 +34,14 @@ inputs:
       against a tampered release. Requires a pinned `version`; takes precedence over `verify_checksum`.
     required: false
 
+  verify_signature:
+    default: 'auto'
+    description: >-
+      Verify the cosign Sigstore bundle (checksums.txt.sigstore.json) of the release's checksums.txt, published from
+      DNSControl v5.8.1 on. 'auto' (default) verifies it when cosign is installed (e.g. with sigstore/cosign-installer)
+      and the version publishes a bundle, 'true' requires both, 'false' skips it. Not used when `checksum` is set.
+    required: false
+
   cmdargs:
     description: DNSControl command and optional arguments
     required: true
@@ -113,6 +121,7 @@ runs:
         CMDARGS: ${{ inputs.cmdargs }}
         VERIFY_CHECKSUM: ${{ inputs.verify_checksum }}
         CHECKSUM: ${{ inputs.checksum }}
+        VERIFY_SIGNATURE: ${{ inputs.verify_signature }}
       shell: bash
       run: |
         # Sanitize inputs
@@ -151,6 +160,18 @@ runs:
           exit 1
         fi
         echo "VERIFY_CHECKSUM=$VERIFY_CHECKSUM" >>"$GITHUB_ENV"
+
+        VERIFY_SIGNATURE=$(tr '[:upper:]' '[:lower:]' <<<"$VERIFY_SIGNATURE")
+        if [[ "$VERIFY_SIGNATURE" != "auto" && "$VERIFY_SIGNATURE" != "true" && "$VERIFY_SIGNATURE" != "false" ]]; then
+          echo "invalid verify_signature \"$VERIFY_SIGNATURE\", must be 'auto', 'true' or 'false'"
+          exit 1
+        fi
+        # the signature covers checksums.txt, so there is nothing to verify without it
+        if [[ "$VERIFY_SIGNATURE" == "true" && "$VERIFY_CHECKSUM" == "false" && -z "$CHECKSUM" ]]; then
+          echo "verify_signature 'true' requires verify_checksum 'true', the signature covers the release's checksums.txt"
+          exit 1
+        fi
+        echo "VERIFY_SIGNATURE=$VERIFY_SIGNATURE" >>"$GITHUB_ENV"
 
         if [[ -n "$CHECKSUM" ]]; then
           if [[ "$DNSCONTROL_VERSION" == "latest" ]]; then
@@ -343,6 +364,9 @@ runs:
           else
             EXPECTED=$(awk -v package="$PACKAGE" '$2 == package || $2 == "*" package { print $1 }' <<<"$CHECKSUM" | sort -u)
           fi
+          if [[ "$VERIFY_SIGNATURE" == "true" ]]; then
+            echo "verify_signature: not needed, the package is verified against the checksum input"
+          fi
         elif [[ "$VERIFY_CHECKSUM" == "true" ]]; then
           # checksums.txt is published next to the package in every release
           SOURCE="$(dirname "$URL")/checksums.txt"
@@ -350,6 +374,55 @@ runs:
             echo "::error title=error::could not download \"$SOURCE\" - set verify_checksum to false to skip checksum verification"
             exit 1
           fi
+
+          # checksums.txt is signed with cosign (keyless, Sigstore bundle) from v5.8.1 on
+          VERSION="$(basename "$(dirname "$URL")")"
+          SIGNED_SINCE="5.8.1"
+          version_ge() {
+            local a b i
+            IFS=. read -ra a <<<"${1%%-*}"
+            IFS=. read -ra b <<<"${2%%-*}"
+            for i in 0 1 2; do
+              (( 10#${a[i]:-0} > 10#${b[i]:-0} )) && return 0
+              (( 10#${a[i]:-0} < 10#${b[i]:-0} )) && return 1
+            done
+            return 0
+          }
+          VERIFY_SIG=false
+          if [[ "$VERIFY_SIGNATURE" != "false" ]]; then
+            if ! version_ge "${VERSION#v}" "$SIGNED_SINCE"; then
+              if [[ "$VERIFY_SIGNATURE" == "true" ]]; then
+                echo "::error title=error::verify_signature is 'true', but DNSControl $VERSION has no signature bundle, they are published from v$SIGNED_SINCE on"
+                exit 1
+              fi
+            elif ! command -v cosign >/dev/null; then
+              if [[ "$VERIFY_SIGNATURE" == "true" ]]; then
+                echo "::error title=error::verify_signature is 'true', but cosign is not installed - install it before this action, e.g. with sigstore/cosign-installer"
+                exit 1
+              fi
+              echo "::notice title=dnscontrol-action::the signature of checksums.txt was not verified as cosign is not installed - install it before this action (e.g. with sigstore/cosign-installer) to verify it, or set verify_signature to false to hide this notice"
+            else
+              VERIFY_SIG=true
+            fi
+          fi
+          if [[ "$VERIFY_SIG" == "true" ]]; then
+            BUNDLE="$SOURCE.sigstore.json"
+            if ! $CURL -L "$BUNDLE" -o "$TEMP/dnscontrol-checksums.txt.sigstore.json"; then
+              echo "::error title=error::could not download \"$BUNDLE\" - set verify_signature to false to skip signature verification"
+              exit 1
+            fi
+            # identity and issuer as documented in the DNSControl release notes
+            if ! cosign verify-blob "$TEMP/dnscontrol-checksums.txt" \
+              --bundle "$TEMP/dnscontrol-checksums.txt.sigstore.json" \
+              --certificate-identity-regexp '^https://github\.com/DNSControl/dnscontrol/\.github/workflows/release_draft\.yml@refs/(tags|heads)/' \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com; then
+              echo "::error title=error::signature verification of \"$SOURCE\" failed, see the cosign error above"
+              exit 1
+            fi
+            echo "signature of checksums.txt verified with cosign against $BUNDLE"
+            SOURCE="$SOURCE (signature verified)"
+          fi
+
           EXPECTED=$(awk -v package="$PACKAGE" '$2 == package || $2 == "*" package { print $1 }' "$TEMP/dnscontrol-checksums.txt")
         fi
 

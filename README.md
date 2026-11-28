@@ -32,8 +32,9 @@ See the comments in the file for setup instructions.
 
 * **cmdargs**: The command and flags you want to run (required)
 * **version**: The DNSControl version to run, e.g. `5.7.0` (optional, default is the latest release)
-* **verify_checksum**: Verify the downloaded package against the release's `checksums.txt` (`true`/`false`, default is `true`; any other value is an error). This catches corrupted downloads, but `checksums.txt` is served from the same release as the package, so use `checksum` to also guard against a tampered release
+* **verify_checksum**: Verify the downloaded package against the release's `checksums.txt` (`true`/`false`, default is `true`; any other value is an error). This catches corrupted downloads, but `checksums.txt` is served from the same release as the package, so also verify its signature (`verify_signature`) or use `checksum` to guard against a tampered release
 * **checksum**: The expected sha256 of the package for the runner's OS/architecture, as a bare hash or as `<sha256>  <filename>` lines (one per platform, e.g. copied from the release's `checksums.txt`). When set, it is used instead of `checksums.txt`, so the trusted hash lives in your own repository. Requires a pinned `version` (not `latest`) and takes precedence over `verify_checksum` (optional)
+* **verify_signature**: Verify the cosign [Sigstore](https://docs.sigstore.dev/) bundle of the release's `checksums.txt`, which proves it was published by the DNSControl release workflow (`auto`/`true`/`false`, default is `auto`). Bundles are published from DNSControl v5.8.1 on. `auto` verifies when cosign is installed and the version has a bundle, and prints a notice when cosign is missing; `true` fails unless both are the case; `false` skips it. Not used when `checksum` is set. See "Verifying signatures" below
 * **dnsconfig_file**: The alternate location of `dnsconfig.js` (optional)
 * **creds_file**: The alternate location of `creds.json` (optional)
 * **output_file**: The file into which the command output should be written (optional)
@@ -61,6 +62,19 @@ with:
   post_pr_comment: true
   post_summary: true
 ```
+
+**Verifying signatures**
+
+cosign is not installed on GitHub-hosted runners, so install it before the action, e.g. with [sigstore/cosign-installer](https://github.com/sigstore/cosign-installer). With `verify_signature: true` the job fails if the signature cannot be verified:
+
+```yaml
+- uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+- uses: DNSControl/dnscontrol-action
+  with:
+    cmdargs: preview
+    verify_signature: true
+```
+
 **Note for Forgejo Users**
 
 This action has been tested on Forgejo Actions and can be used as above, with a change to call the action at this project URL
